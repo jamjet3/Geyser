@@ -26,7 +26,9 @@
 package org.geysermc.geyser.entity.vehicle;
 
 import lombok.Setter;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.math.TrigMath;
+import org.cloudburstmc.math.vector.Vector3d;
 import org.cloudburstmc.math.vector.Vector3f;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityFlag;
 import org.geysermc.geyser.entity.type.living.animal.horse.AbstractHorseEntity;
@@ -41,8 +43,32 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
     @Setter
     private boolean allowStandSliding;
 
+    // MODN: opt-in, per-horse/session diagnostic state; no movement changes.
+    private final @Nullable HorseMovementDiagnostics movementDiagnostics;
+
     public HorseVehicleComponent(AbstractHorseEntity vehicle) {
         super(vehicle, 1.5f);
+        this.movementDiagnostics = HorseMovementDiagnostics.create(vehicle);
+    }
+
+    public @Nullable HorseMovementDiagnostics getMovementDiagnostics() {
+        return movementDiagnostics;
+    }
+
+    @Override
+    public void onMount() {
+        super.onMount();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.begin();
+        }
+    }
+
+    @Override
+    public void onDismount() {
+        super.onDismount();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.end();
+        }
     }
 
     @Override
@@ -51,12 +77,22 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
             this.allowStandSliding = false;
         }
 
+        if (movementDiagnostics != null) {
+            movementDiagnostics.tickStart();
+        }
         super.tickVehicle();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.tickEnd();
+        }
     }
 
     @Override
     protected Vector3f getInputVector(VehicleComponent<AbstractHorseEntity>.VehicleContext ctx, float speed, Vector3f input) {
         SessionPlayerEntity player = vehicle.getSession().getPlayerEntity();
+        if (movementDiagnostics != null && movementDiagnostics.isActive()) {
+            // 'input' is the actual post-0.98, horse-specific input passed by travel().
+            movementDiagnostics.simulatedInput(player.getVehicleInput(), input, speed);
+        }
         float jumpLeapStrength = player.getVehicleJumpStrength();
         if (vehicle.isOnGround() && jumpLeapStrength == 0.0F && vehicle.getFlag(EntityFlag.STANDING) && !this.allowStandSliding) {
             return Vector3f.ZERO;
@@ -81,6 +117,18 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
         }
 
         return inputVelocity;
+    }
+
+    @Override
+    protected void moveVehicle(Vector3d javaPos, Vector3f lastRotation) {
+        if (movementDiagnostics == null || !movementDiagnostics.isActive()) {
+            super.moveVehicle(javaPos, lastRotation);
+            return;
+        }
+        Vector3f previousPosition = vehicle.position();
+        super.moveVehicle(javaPos, lastRotation);
+        // The superclass sends the actual ServerboundMoveVehiclePacket.
+        movementDiagnostics.simulatedMove(previousPosition.toDouble(), javaPos);
     }
 
     @Override

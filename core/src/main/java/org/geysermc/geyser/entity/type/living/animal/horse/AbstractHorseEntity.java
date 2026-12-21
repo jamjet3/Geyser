@@ -41,6 +41,7 @@ import org.geysermc.geyser.entity.attribute.GeyserAttributeType;
 import org.geysermc.geyser.entity.spawn.EntitySpawnContext;
 import org.geysermc.geyser.entity.type.living.animal.AnimalEntity;
 import org.geysermc.geyser.entity.vehicle.ClientVehicle;
+import org.geysermc.geyser.entity.vehicle.HorseMovementDiagnostics;
 import org.geysermc.geyser.entity.vehicle.HorseVehicleComponent;
 import org.geysermc.geyser.entity.vehicle.VehicleComponent;
 import org.geysermc.geyser.input.InputLocksFlag;
@@ -142,6 +143,12 @@ public class AbstractHorseEntity extends AnimalEntity implements ClientVehicle {
         AttributeData attributeData = super.calculateAttribute(javaAttribute, type);
         if (javaAttribute.getType() == AttributeType.Builtin.JUMP_STRENGTH) {
             vehicleComponent.setHorseJumpStrength(attributeData.getValue());
+        } else if (javaAttribute.getType() == AttributeType.Builtin.MOVEMENT_SPEED) {
+            // MODN: record the received Java attribute and the unchanged Bedrock value.
+            HorseMovementDiagnostics diagnostics = vehicleComponent.getMovementDiagnostics();
+            if (diagnostics != null) {
+                diagnostics.speedAttribute(javaAttribute, attributeData.getValue());
+            }
         }
         return attributeData;
     }
