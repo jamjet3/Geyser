@@ -69,6 +69,7 @@ public final class HorseMovementDiagnostics {
     // Retained before mounting as Java can send the attributes before the rider arrives.
     private double javaBase = Double.NaN;
     private double javaEffective = Double.NaN;
+    private float rawBedrockAttribute = Float.NaN;
     private float bedrockAttribute = Float.NaN;
     private boolean attributeSeen;
 
@@ -82,6 +83,11 @@ public final class HorseMovementDiagnostics {
     private int inputPackets;
     private int predictedFlags;
     private int clientEligible;
+    private int fullForwardPackets;
+    private int clientGroundedMoves;
+    private long clientSegmentTicks;
+    private int clientTickGaps;
+    private int clientTickResets;
     private int simInputs;
     private int attributeUpdates;
     private int backendVehiclePackets;
@@ -93,6 +99,15 @@ public final class HorseMovementDiagnostics {
     private float simulationTravelSpeed = Float.NaN;
     private final Distance client = new Distance();
     private final Distance simulated = new Distance();
+    // Independent of horse.position(): ordinary backend entity updates can change that
+    // cache between packets. Keep this anchor across report windows, not across rides.
+    private @Nullable Vector3d previousForwarded;
+    private @Nullable MovementPath previousPath;
+    private long previousForwardedClientTick = -1;
+
+    private enum MovementPath {
+        CLIENT, SIMULATED
+    }
 
     private HorseMovementDiagnostics(AbstractHorseEntity horse) {
         this.horse = horse;
@@ -100,14 +115,10 @@ public final class HorseMovementDiagnostics {
     }
 
     public static @Nullable HorseMovementDiagnostics create(AbstractHorseEntity horse) {
-        if (!ENABLED) {
+        if (!ENABLED || !HorseMovementSpeedCorrection.supportsHorse(horse)) {
             return null;
         }
-        // The experiment concerns horses, not llamas, donkeys, mules or other vehicles.
-        return switch (horse.getEntityType()) {
-            case HORSE, SKELETON_HORSE, ZOMBIE_HORSE -> new HorseMovementDiagnostics(horse);
-            default -> null;
-        };
+        return new HorseMovementDiagnostics(horse);
     }
 
     public static @Nullable HorseMovementDiagnostics forVehicle(Entity entity) {
@@ -122,7 +133,7 @@ public final class HorseMovementDiagnostics {
         if (PLAYERS.isEmpty()) {
             return true;
         }
-        String javaName = session.javaUsername();
+        @Nullable String javaName = session.javaUsername();
         return PLAYERS.contains(session.bedrockUsername().toLowerCase(Locale.ROOT))
                 || (javaName != null && PLAYERS.contains(javaName.toLowerCase(Locale.ROOT)));
     }
@@ -138,9 +149,11 @@ public final class HorseMovementDiagnostics {
         active = true;
         ride = NEXT_RIDE.incrementAndGet();
         sequence = 0;
+        clearForwardedAnchor();
         resetWindow(System.nanoTime());
         log("START " + identity() + " version=" + session.version()
-                + " protocol=" + session.protocolVersion() + " platform=" + session.platform());
+                + " protocol=" + session.protocolVersion() + " platform=" + session.platform()
+                + String.format(Locale.ROOT, " speedFactor=%.6f", HorseMovementSpeedCorrection.factor()));
     }
 
     public void end() {
@@ -153,6 +166,7 @@ public final class HorseMovementDiagnostics {
         }
         log("END " + identity());
         active = false;
+        clearForwardedAnchor();
     }
 
     public void tickStart() {
@@ -173,10 +187,11 @@ public final class HorseMovementDiagnostics {
         }
     }
 
-    public void speedAttribute(Attribute javaAttribute, float translatedValue) {
-        // Exactly the calculation used by LivingEntity.calculateAttribute().
+    public void speedAttribute(Attribute javaAttribute, float rawValue, float translatedValue) {
+        // Both samples come from the same translation; only the Bedrock value is scaled.
         javaBase = javaAttribute.getValue();
         javaEffective = AttributeUtils.calculateValue(javaAttribute);
+        rawBedrockAttribute = rawValue;
         bedrockAttribute = translatedValue;
         attributeSeen = true;
         if (isActive()) {
@@ -202,13 +217,23 @@ public final class HorseMovementDiagnostics {
         if (eligibleForClientForwarding) {
             clientEligible++;
         }
-        packetInput = packet.getMotion();
+        Vector2f raw = packet.getMotion();
+        packetInput = raw;
+        if (Math.abs(raw.getX()) < 0.0001f && Math.abs(raw.getY() - 1.0f) < 0.0001f) {
+            fullForwardPackets++;
+        }
+        if (!eligibleForClientForwarding && previousPath == MovementPath.CLIENT) {
+            clearForwardedAnchor();
+        }
         inputMode = String.valueOf(packet.getInputMode());
     }
 
-    public void clientMove(Vector3d before, Vector3d forwarded) {
+    public void clientMove(long clientTick, Vector3d forwarded) {
         if (isActive()) {
-            client.add(before, forwarded);
+            if (horse.isOnGround()) {
+                clientGroundedMoves++;
+            }
+            recordForwarded(MovementPath.CLIENT, clientTick, forwarded);
         }
     }
 
@@ -221,16 +246,56 @@ public final class HorseMovementDiagnostics {
         }
     }
 
-    public void simulatedMove(Vector3d before, Vector3d forwarded) {
+    public void simulatedMove(Vector3d forwarded) {
         if (isActive()) {
-            simulated.add(before, forwarded);
+            recordForwarded(MovementPath.SIMULATED, -1, forwarded);
         }
+    }
+
+    private void recordForwarded(MovementPath path, long clientTick, Vector3d forwarded) {
+        Distance sample = path == MovementPath.CLIENT ? client : simulated;
+        sample.moves++;
+        @Nullable Vector3d last = previousForwarded;
+        if (last != null && previousPath == path) {
+            if (path == MovementPath.CLIENT) {
+                long ticks = clientTick - previousForwardedClientTick;
+                if (ticks > 0) {
+                    clientSegmentTicks += ticks;
+                    if (ticks > 1) {
+                        clientTickGaps++;
+                    }
+                    sample.addSegment(last, forwarded);
+                } else {
+                    // Do not infer travel from duplicate or out-of-order input ticks.
+                    clientTickResets++;
+                    sample.anchors++;
+                    clearForwardedAnchor();
+                    return;
+                }
+            } else {
+                sample.addSegment(last, forwarded);
+            }
+        } else {
+            // First packet of a ride, a path transition, or an explicit backend correction.
+            sample.anchors++;
+        }
+        previousForwarded = forwarded;
+        previousPath = path;
+        previousForwardedClientTick = clientTick;
+    }
+
+    private void clearForwardedAnchor() {
+        previousForwarded = null;
+        previousPath = null;
+        previousForwardedClientTick = -1;
     }
 
     public void backendVehicleMove(Vector3d before, Vector3d target) {
         if (isActive()) {
             backendVehiclePackets++;
             backendVehicleDistance += Math.hypot(target.getX() - before.getX(), target.getZ() - before.getZ());
+            // An explicit position correction may be a teleport; don't count that as a ridden segment.
+            clearForwardedAnchor();
         }
     }
 
@@ -249,20 +314,28 @@ public final class HorseMovementDiagnostics {
         log(event + " " + identity() + String.format(Locale.ROOT,
                 " seq=%d path=%s elapsedMs=%.3f sessionTicks=%d inputPackets=%d clientTickFirst=%d clientTickLast=%d"
                         + " predictedFlags=%d clientEligible=%d clientMoves=%d simInputs=%d simMoves=%d"
+                        + " fullForwardPackets=%d clientGroundedMoves=%d"
                         + " backendVehiclePackets=%d backendVehicleDist=%.5f"
-                        + " attrSeen=%s attrUpdates=%d javaBase=%.9f javaEffective=%.9f bedrockAttr=%.9f simMoveSpeed=%.9f"
+                        + " speedFactor=%.6f attrSeen=%s attrUpdates=%d javaBase=%.9f javaEffective=%.9f"
+                        + " bedrockRaw=%.9f bedrockAttr=%.9f simMoveSpeed=%.9f"
                         + " inputMode=%s packetInput=%s simRaw=%s simRidden=%s simTravelSpeed=%.9f"
-                        + " clientDist=%.5f clientNet=%.5f clientBps=%.5f"
-                        + " simDist=%.5f simNet=%.5f simBps=%.5f"
-                        + " proxyPos=(%.5f,%.5f,%.5f) onGround=%s scale=%.5f",
+                        + " clientSegments=%d clientAnchors=%d clientSegmentTicks=%d clientTickGaps=%d clientTickResets=%d"
+                        + " clientDist=%.5f clientNet=%.5f clientBps=%.5f clientTickBps=%.5f"
+                        + " simSegments=%d simAnchors=%d simDist=%.5f simNet=%.5f simBps=%.5f"
+                        + " forwardedPos=%s proxyPos=(%.5f,%.5f,%.5f) onGround=%s scale=%.5f",
                 ++sequence, path, seconds * 1000, sessionTicks, inputPackets, firstClientTick, lastClientTick,
                 predictedFlags, clientEligible, client.moves, simInputs, simulated.moves,
+                fullForwardPackets, clientGroundedMoves,
                 backendVehiclePackets, backendVehicleDistance,
-                attributeSeen, attributeUpdates, javaBase, javaEffective, bedrockAttribute, component.getMoveSpeed(),
+                HorseMovementSpeedCorrection.factor(), attributeSeen, attributeUpdates, javaBase, javaEffective,
+                rawBedrockAttribute, bedrockAttribute, component.getMoveSpeed(),
                 inputMode, vector(packetInput), vector(simulationRaw), vector(simulationRidden), simulationTravelSpeed,
+                client.segments, client.anchors, clientSegmentTicks, clientTickGaps, clientTickResets,
                 client.distance, client.net(), client.distance / seconds,
-                simulated.distance, simulated.net(), simulated.distance / seconds,
-                position.getX(), position.getY(), position.getZ(), horse.isOnGround(), component.getScale()));
+                clientSegmentTicks > 0 ? client.distance * 20.0 / clientSegmentTicks : Double.NaN,
+                simulated.segments, simulated.anchors, simulated.distance, simulated.net(), simulated.distance / seconds,
+                vector(previousForwarded), position.getX(), position.getY(), position.getZ(),
+                horse.isOnGround(), component.getScale()));
         resetWindow(now);
     }
 
@@ -271,6 +344,8 @@ public final class HorseMovementDiagnostics {
         firstClientTick = -1;
         lastClientTick = -1;
         sessionTicks = inputPackets = predictedFlags = clientEligible = simInputs = 0;
+        fullForwardPackets = clientGroundedMoves = clientTickGaps = clientTickResets = 0;
+        clientSegmentTicks = 0;
         attributeUpdates = backendVehiclePackets = 0;
         backendVehicleDistance = 0;
         inputMode = "-";
@@ -283,7 +358,7 @@ public final class HorseMovementDiagnostics {
     }
 
     private String identity() {
-        return "ride=" + ride + " bedrock=\"" + safeName(session.bedrockUsername()) + "\" java=\""
+        return "traceVersion=2 ride=" + ride + " bedrock=\"" + safeName(session.bedrockUsername()) + "\" java=\""
                 + safeName(session.javaUsername()) + "\" horse=" + horse.javaId() + " type=" + horse.getEntityType();
     }
 
@@ -303,19 +378,25 @@ public final class HorseMovementDiagnostics {
         return v == null ? "-" : String.format(Locale.ROOT, "(%.6f,%.6f,%.6f)", v.getX(), v.getY(), v.getZ());
     }
 
+    private static String vector(@Nullable Vector3d v) {
+        return v == null ? "-" : String.format(Locale.ROOT, "(%.6f,%.6f,%.6f)", v.getX(), v.getY(), v.getZ());
+    }
+
     private static final class Distance {
         private int moves;
+        private int segments;
+        private int anchors;
         private double distance;
         private double dx;
         private double dz;
 
-        private void add(Vector3d before, Vector3d after) {
+        private void addSegment(Vector3d before, Vector3d after) {
             double x = after.getX() - before.getX();
             double z = after.getZ() - before.getZ();
             distance += Math.hypot(x, z);
             dx += x;
             dz += z;
-            moves++;
+            segments++;
         }
 
         private double net() {
@@ -323,7 +404,7 @@ public final class HorseMovementDiagnostics {
         }
 
         private void clear() {
-            moves = 0;
+            moves = segments = anchors = 0;
             distance = dx = dz = 0;
         }
     }

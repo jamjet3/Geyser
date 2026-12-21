@@ -48,6 +48,8 @@ import org.geysermc.geyser.entity.spawn.EntitySpawnContext;
 import org.geysermc.geyser.entity.type.living.animal.HappyGhastEntity;
 import org.geysermc.geyser.entity.vehicle.ClientVehicle;
 import org.geysermc.geyser.entity.vehicle.HappyGhastVehicleComponent;
+import org.geysermc.geyser.entity.vehicle.HorseVehicleComponent;
+import org.geysermc.geyser.entity.vehicle.VehicleComponent;
 import org.geysermc.geyser.inventory.GeyserItemStack;
 import org.geysermc.geyser.item.Items;
 import org.geysermc.geyser.item.type.Item;
@@ -674,10 +676,16 @@ public class LivingEntity extends Entity implements Tickable {
                 }
                 case MOVEMENT_SPEED -> {
                     AttributeData attributeData = calculateAttribute(javaAttribute, GeyserAttributeType.MOVEMENT_SPEED);
-                    newAttributes.add(attributeData);
                     if (this instanceof ClientVehicle clientVehicle) {
-                        clientVehicle.getVehicleComponent().setMoveSpeed(attributeData.getValue());
+                        VehicleComponent<?> component = clientVehicle.getVehicleComponent();
+                        // Always retain the uncorrected Java-derived speed for Geyser's simulation.
+                        component.setMoveSpeed(attributeData.getValue());
+                        if (component instanceof HorseVehicleComponent horseComponent) {
+                            // MODN: change only the outbound Bedrock attribute, and only for supported horses.
+                            attributeData = horseComponent.translateMovementSpeed(javaAttribute, attributeData);
+                        }
                     }
+                    newAttributes.add(attributeData);
                 }
                 case STEP_HEIGHT -> {
                     if (this instanceof ClientVehicle clientVehicle) {

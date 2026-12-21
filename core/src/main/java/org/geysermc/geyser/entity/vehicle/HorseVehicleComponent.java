@@ -30,11 +30,13 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.math.TrigMath;
 import org.cloudburstmc.math.vector.Vector3d;
 import org.cloudburstmc.math.vector.Vector3f;
+import org.cloudburstmc.protocol.bedrock.data.AttributeData;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityFlag;
 import org.geysermc.geyser.entity.type.living.animal.horse.AbstractHorseEntity;
 import org.geysermc.geyser.entity.type.living.animal.horse.SkeletonHorseEntity;
 import org.geysermc.geyser.entity.type.player.SessionPlayerEntity;
 import org.geysermc.mcprotocollib.protocol.data.game.entity.Effect;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.attribute.Attribute;
 
 public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity> {
     @Setter
@@ -53,6 +55,18 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
 
     public @Nullable HorseMovementDiagnostics getMovementDiagnostics() {
         return movementDiagnostics;
+    }
+
+    /**
+     * Called by LivingEntity after it caches the original, unscaled movement speed.
+     * The returned attribute is for the Bedrock client only.
+     */
+    public AttributeData translateMovementSpeed(Attribute javaAttribute, AttributeData rawAttribute) {
+        AttributeData translated = HorseMovementSpeedCorrection.translate(vehicle, rawAttribute);
+        if (movementDiagnostics != null) {
+            movementDiagnostics.speedAttribute(javaAttribute, rawAttribute.getValue(), translated.getValue());
+        }
+        return translated;
     }
 
     @Override
@@ -125,10 +139,9 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
             super.moveVehicle(javaPos, lastRotation);
             return;
         }
-        Vector3f previousPosition = vehicle.position();
         super.moveVehicle(javaPos, lastRotation);
-        // The superclass sends the actual ServerboundMoveVehiclePacket.
-        movementDiagnostics.simulatedMove(previousPosition.toDouble(), javaPos);
+        // Observe consecutive outgoing positions, never the shared cached entity position.
+        movementDiagnostics.simulatedMove(javaPos);
     }
 
     @Override

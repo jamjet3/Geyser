@@ -366,7 +366,7 @@ public final class BedrockPlayerAuthInputTranslator extends PacketTranslator<Pla
             );
             session.sendDownstreamGamePacket(moveVehiclePacket);
             if (horseDiagnostics != null && horseDiagnostics.isActive()) {
-                horseDiagnostics.clientMove(position.toDouble(), vehiclePosition.toDouble());
+                horseDiagnostics.clientMove(packet.getTick(), vehiclePosition.toDouble());
             }
         }
     }
