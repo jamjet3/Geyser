@@ -45,6 +45,7 @@ import org.geysermc.geyser.entity.type.living.animal.nautilus.AbstractNautilusEn
 import org.geysermc.geyser.entity.type.player.PlayerEntity;
 import org.geysermc.geyser.entity.type.player.SessionPlayerEntity;
 import org.geysermc.geyser.entity.vehicle.ClientVehicle;
+import org.geysermc.geyser.entity.vehicle.HorseMovementDiagnostics;
 import org.geysermc.geyser.entity.vehicle.HorseVehicleComponent;
 import org.geysermc.geyser.level.physics.BoundingBox;
 import org.geysermc.geyser.session.GeyserSession;
@@ -285,6 +286,12 @@ public final class BedrockPlayerAuthInputTranslator extends PacketTranslator<Pla
             sendMovement = inClientPredictedVehicle && (vehicle.getPassengers().size() == 1 || session.getPlayerEntity().isRidingInFront());
         }
 
+        // MODN: observe the real input packet and branch decision, without modifying either.
+        HorseMovementDiagnostics horseDiagnostics = HorseMovementDiagnostics.forVehicle(vehicle);
+        if (horseDiagnostics != null) {
+            horseDiagnostics.clientInput(packet, sendMovement);
+        }
+
         if ((vehicle instanceof AbstractHorseEntity || vehicle instanceof AbstractNautilusEntity) && !vehicle.getFlag(EntityFlag.HAS_DASH_COOLDOWN)) {
             // Behavior verified as of Java Edition 1.21.3
             int currentJumpingTicks = session.getInputCache().getJumpingTicks();
@@ -359,6 +366,9 @@ public final class BedrockPlayerAuthInputTranslator extends PacketTranslator<Pla
                 vehicle.isOnGround()
             );
             session.sendDownstreamGamePacket(moveVehiclePacket);
+            if (horseDiagnostics != null && horseDiagnostics.isActive()) {
+                horseDiagnostics.clientMove(packet.getTick(), vehiclePosition.toDouble());
+            }
         }
     }
 }

@@ -26,13 +26,17 @@
 package org.geysermc.geyser.entity.vehicle;
 
 import lombok.Setter;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.math.TrigMath;
+import org.cloudburstmc.math.vector.Vector3d;
 import org.cloudburstmc.math.vector.Vector3f;
+import org.cloudburstmc.protocol.bedrock.data.AttributeData;
 import org.cloudburstmc.protocol.bedrock.data.entity.EntityFlag;
 import org.geysermc.geyser.entity.type.living.animal.horse.AbstractHorseEntity;
 import org.geysermc.geyser.entity.type.living.animal.horse.SkeletonHorseEntity;
 import org.geysermc.geyser.entity.type.player.SessionPlayerEntity;
 import org.geysermc.mcprotocollib.protocol.data.game.entity.Effect;
+import org.geysermc.mcprotocollib.protocol.data.game.entity.attribute.Attribute;
 
 public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity> {
     @Setter
@@ -41,8 +45,44 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
     @Setter
     private boolean allowStandSliding;
 
+    // MODN: opt-in, per-horse/session diagnostic state; no movement changes.
+    private final @Nullable HorseMovementDiagnostics movementDiagnostics;
+
     public HorseVehicleComponent(AbstractHorseEntity vehicle) {
         super(vehicle, 1.5f);
+        this.movementDiagnostics = HorseMovementDiagnostics.create(vehicle);
+    }
+
+    public @Nullable HorseMovementDiagnostics getMovementDiagnostics() {
+        return movementDiagnostics;
+    }
+
+    /**
+     * Called by LivingEntity after it caches the original, unscaled movement speed.
+     * The returned attribute is for the Bedrock client only.
+     */
+    public AttributeData translateMovementSpeed(Attribute javaAttribute, AttributeData rawAttribute) {
+        AttributeData translated = HorseMovementSpeedCorrection.translate(vehicle, rawAttribute);
+        if (movementDiagnostics != null) {
+            movementDiagnostics.speedAttribute(javaAttribute, rawAttribute.getValue(), translated.getValue());
+        }
+        return translated;
+    }
+
+    @Override
+    public void onMount() {
+        super.onMount();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.begin();
+        }
+    }
+
+    @Override
+    public void onDismount() {
+        super.onDismount();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.end();
+        }
     }
 
     @Override
@@ -51,12 +91,22 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
             this.allowStandSliding = false;
         }
 
+        if (movementDiagnostics != null) {
+            movementDiagnostics.tickStart();
+        }
         super.tickVehicle();
+        if (movementDiagnostics != null) {
+            movementDiagnostics.tickEnd();
+        }
     }
 
     @Override
     protected Vector3f getInputVector(VehicleComponent<AbstractHorseEntity>.VehicleContext ctx, float speed, Vector3f input) {
         SessionPlayerEntity player = vehicle.getSession().getPlayerEntity();
+        if (movementDiagnostics != null && movementDiagnostics.isActive()) {
+            // 'input' is the actual post-0.98, horse-specific input passed by travel().
+            movementDiagnostics.simulatedInput(player.getVehicleInput(), input, speed);
+        }
         float jumpLeapStrength = player.getVehicleJumpStrength();
         if (vehicle.isOnGround() && jumpLeapStrength == 0.0F && vehicle.getFlag(EntityFlag.STANDING) && !this.allowStandSliding) {
             return Vector3f.ZERO;
@@ -81,6 +131,17 @@ public class HorseVehicleComponent extends VehicleComponent<AbstractHorseEntity>
         }
 
         return inputVelocity;
+    }
+
+    @Override
+    protected void moveVehicle(Vector3d javaPos, Vector3f lastRotation) {
+        if (movementDiagnostics == null || !movementDiagnostics.isActive()) {
+            super.moveVehicle(javaPos, lastRotation);
+            return;
+        }
+        super.moveVehicle(javaPos, lastRotation);
+        // Observe consecutive outgoing positions, never the shared cached entity position.
+        movementDiagnostics.simulatedMove(javaPos);
     }
 
     @Override
